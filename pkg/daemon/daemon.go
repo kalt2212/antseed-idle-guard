@@ -17,6 +17,9 @@ import (
 const (
 	defaultPollInterval = 2 * time.Second
 	defaultDrainTimeout = 2500 * time.Millisecond
+	// maxSuspendFailures is how many consecutive failed Suspend calls are tolerated before the
+	// worker is stopped instead.
+	maxSuspendFailures = 3
 )
 
 // Policy decides whether the host may run the worker right now.
@@ -43,11 +46,12 @@ type Config struct {
 
 // Daemon runs one poll per tick. Run owns it; Step must not be called concurrently with Run.
 type Daemon struct {
-	cfg     Config
-	sensors platform.Collector
-	policy  Policy
-	worker  Worker
-	fsm     *supervisor.StateMachine
+	cfg           Config
+	sensors       platform.Collector
+	policy        Policy
+	worker        Worker
+	fsm           *supervisor.StateMachine
+	suspendFailed int // consecutive failed Suspend calls during Draining
 }
 
 // New validates cfg and wires the components. Invalid config wraps supervisor.ERR.InvalidParams.
@@ -169,10 +173,12 @@ func (d *Daemon) running(obs observation) error {
 	return errors.Join(crash, d.drain())
 }
 
-// drain gives the worker DrainTimeout to exit. On timeout it is frozen with SIGSTOP. A failed
-// TryDrain leaves the state at Draining, and the next poll retries it.
+// drain gives the worker DrainTimeout to exit. If it is still running, it is frozen with SIGSTOP
+// and the state moves to Suspended. If the freeze fails, the state stays at Draining and the next
+// poll retries. After maxSuspendFailures consecutive failures the worker is stopped instead.
 func (d *Daemon) drain() error {
 	if d.worker.Exited() {
+		d.suspendFailed = 0
 		return d.apply(supervisor.EventDrainComplete)
 	}
 	exited, err := d.worker.TryDrain(d.cfg.DrainTimeout)
@@ -180,15 +186,25 @@ func (d *Daemon) drain() error {
 		return fmt.Errorf("drain worker: %w", err)
 	}
 	if exited {
+		d.suspendFailed = 0
 		return d.apply(supervisor.EventDrainComplete)
 	}
-	if err := d.apply(supervisor.EventDrainTimeout); err != nil {
-		return err
-	}
 	if err := d.worker.Suspend(); err != nil {
-		return fmt.Errorf("suspend worker after drain timeout: %w", err)
+		d.suspendFailed++
+		if d.suspendFailed < maxSuspendFailures {
+			return fmt.Errorf("suspend worker after drain timeout (failure %d of %d, retrying next poll): %w",
+				d.suspendFailed, maxSuspendFailures, err)
+		}
+		if stopErr := d.worker.Stop(); stopErr != nil {
+			// Keep the failure count at the limit so the next poll tries the stop again.
+			return fmt.Errorf("stop worker after %d failed suspends: %w", d.suspendFailed, errors.Join(err, stopErr))
+		}
+		d.suspendFailed = 0
+		return errors.Join(fmt.Errorf("stopped worker after %d failed suspends: %w", maxSuspendFailures, err),
+			d.apply(supervisor.EventDrainComplete))
 	}
-	return nil
+	d.suspendFailed = 0
+	return d.apply(supervisor.EventDrainTimeout)
 }
 
 // suspended stays frozen until the host is idle and eligible again. Then it stops the frozen
@@ -249,5 +265,6 @@ func (d *Daemon) shutdown() error {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	d.suspendFailed = 0
 	return errors.Join(errs...)
 }
