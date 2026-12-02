@@ -55,12 +55,36 @@ func TestParseThermalPressure(t *testing.T) {
 		{"CPU_Speed_Limit = 60", policy.ThermalHeavy},
 		{"CPU_Speed_Limit = 20", policy.ThermalTrapping},
 		{"CPU_Scheduler_Limit = 100", policy.ThermalNominal},
+		{"Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\n", policy.ThermalNominal},
 	}
 	for _, c := range cases {
 		got, err := ParseThermalPressure(c.out)
 		if err != nil || got != c.want {
 			t.Fatalf("ParseThermalPressure(%q) = %v, %v; want %v", c.out, got, err, c.want)
 		}
+	}
+}
+
+func TestParseThermalPressureRejectsInvalidOutput(t *testing.T) {
+	cases := []string{
+		"Error: unable to read thermal state",
+		"  Error: pmset failed\n",
+		"molten lava",
+		"",
+		"CPU_Speed_Limit = 9999999999999999999999",
+	}
+	for _, out := range cases {
+		got, err := ParseThermalPressure(out)
+		if err == nil {
+			t.Fatalf("ParseThermalPressure(%q) = %v, nil; want an error, never a healthy reading", out, got)
+		}
+	}
+}
+
+func TestParseThermalPressureErrorWrapsInvalidParams(t *testing.T) {
+	_, err := ParseThermalPressure("Error: pmset failed")
+	if !errors.Is(err, supervisor.ERR.InvalidParams) {
+		t.Fatalf("error = %v, want ERR.InvalidParams", err)
 	}
 }
 
