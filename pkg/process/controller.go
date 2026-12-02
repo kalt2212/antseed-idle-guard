@@ -44,8 +44,8 @@ func New(cfg Config) (*Controller, error) {
 	return &Controller{cfg: cfg}, nil
 }
 
-// Start launches the worker. The process is killed if ctx is cancelled before it exits.
-// Starting while a worker is already running wraps supervisor.ERR.InvalidParams.
+// Start launches the worker in its own process group. The process is killed if ctx is cancelled
+// before it exits. Starting while a worker is already running wraps supervisor.ERR.InvalidParams.
 func (c *Controller) Start(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("%w: context must not be nil", supervisor.ERR.InvalidParams)
@@ -59,6 +59,8 @@ func (c *Controller) Start(ctx context.Context) error {
 	if len(c.cfg.Env) > 0 {
 		cmd.Env = append(os.Environ(), c.cfg.Env...)
 	}
+	// A new process group lets group signals reach the worker's children too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", c.cfg.Command, err)
 	}
@@ -76,14 +78,14 @@ func (c *Controller) Start(ctx context.Context) error {
 	return nil
 }
 
-// Suspend pauses the worker with SIGSTOP.
+// Suspend pauses the worker and its process group with SIGSTOP.
 func (c *Controller) Suspend() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.signalLocked(syscall.SIGSTOP)
 }
 
-// Resume continues a suspended worker with SIGCONT.
+// Resume continues a suspended worker and its process group with SIGCONT.
 func (c *Controller) Resume() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,8 +93,9 @@ func (c *Controller) Resume() error {
 }
 
 // Drain asks the worker to exit with SIGTERM and waits up to timeout. If it is still running
-// after that, it is killed with SIGKILL and Drain returns once the process has been reaped.
-// A negative timeout wraps supervisor.ERR.InvalidParams. Draining with no running worker returns nil.
+// after that, the worker's process group is killed with SIGKILL and Drain returns once the
+// process has been reaped. A negative timeout wraps supervisor.ERR.InvalidParams. Draining with
+// no running worker returns nil.
 func (c *Controller) Drain(timeout time.Duration) error {
 	if timeout < 0 {
 		return fmt.Errorf("%w: timeout must be >= 0, got %v", supervisor.ERR.InvalidParams, timeout)
@@ -124,7 +127,9 @@ func (c *Controller) Drain(timeout time.Duration) error {
 
 	c.mu.Lock()
 	var err error
-	if c.alive() {
+	// Only kill the worker we were waiting for. If it exited and a replacement was started,
+	// done no longer matches c.done and the replacement must be left alone.
+	if c.done == done && c.alive() {
 		err = c.signalLocked(syscall.SIGKILL)
 	}
 	c.mu.Unlock()
@@ -213,10 +218,16 @@ func (c *Controller) alive() bool {
 }
 
 // signalLocked must be called with c.mu held. It refuses to signal a process that has exited,
-// so a reaped PID is never targeted.
+// so a reaped PID is never targeted. The signal goes to the worker's process group (-pgid), so
+// its children are affected too. If the group ID cannot be read, it signals the PID alone.
 func (c *Controller) signalLocked(sig syscall.Signal) error {
 	if !c.alive() {
 		return fmt.Errorf("%w: no running process", supervisor.ERR.InvalidParams)
 	}
-	return syscall.Kill(c.cmd.Process.Pid, sig)
+	pid := c.cmd.Process.Pid
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid <= 0 {
+		return syscall.Kill(pid, sig)
+	}
+	return syscall.Kill(-pgid, sig)
 }
