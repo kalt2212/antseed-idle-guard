@@ -73,7 +73,7 @@ type Transition struct {
 }
 
 type key struct {
-	from  State
+	from State
 	event Event
 }
 
