@@ -72,11 +72,20 @@ func ThermalFromSpeedLimit(limit int) policy.ThermalPressure {
 }
 
 // ParseThermalPressure reads CPU_Speed_Limit from `pmset -g therm` output.
-// When no limit is printed, the machine is not throttled and the result is nominal.
+// Output that names no limit is nominal only when it carries the known "No thermal warning level"
+// or "No performance warning level" notes, which macOS prints on an unthrottled machine. Any other
+// output without a limit, including "Error:" lines, wraps supervisor.ERR.InvalidParams, so a
+// failed read is never reported as a healthy one.
 func ParseThermalPressure(out string) (policy.ThermalPressure, error) {
+	if strings.HasPrefix(strings.TrimSpace(out), "Error:") {
+		return policy.ThermalNominal, fmt.Errorf("%w: pmset reported an error: %s", supervisor.ERR.InvalidParams, strings.TrimSpace(out))
+	}
 	m := speedLimitRe.FindStringSubmatch(out)
 	if m == nil {
-		return policy.ThermalNominal, nil
+		if strings.Contains(out, "No thermal warning level") || strings.Contains(out, "No performance warning level") {
+			return policy.ThermalNominal, nil
+		}
+		return policy.ThermalNominal, fmt.Errorf("%w: unrecognised pmset thermal output", supervisor.ERR.InvalidParams)
 	}
 	limit, err := strconv.Atoi(m[1])
 	if err != nil {
