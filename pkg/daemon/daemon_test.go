@@ -33,6 +33,7 @@ type fakeWorker struct {
 	drainErr   error
 	startErr   error
 	stopErr    error
+	suspendErr error
 	calls      []string
 }
 
@@ -61,7 +62,7 @@ func (w *fakeWorker) TryDrain(timeout time.Duration) (bool, error) {
 
 func (w *fakeWorker) Suspend() error {
 	w.calls = append(w.calls, "suspend")
-	return nil
+	return w.suspendErr
 }
 
 func (w *fakeWorker) Stop() error {
@@ -189,6 +190,65 @@ func TestRunningDrainTimeoutSuspends(t *testing.T) {
 	assertCalls(t, h.worker, "start", "drain", "suspend")
 }
 
+func TestDrainSuspendFailureStaysDrainingAndRetries(t *testing.T) {
+	w := &fakeWorker{drainExits: false, suspendErr: errors.New("EPERM")}
+	h := newHarness(t, awaySensors(), w)
+	step(t, h.d)
+	step(t, h.d)
+	h.sensors.idle = 5
+	if err := h.d.Step(); err == nil {
+		t.Fatal("Step returned nil for a failed suspend")
+	}
+	expectState(t, h.d, supervisor.StateDraining)
+
+	if err := h.d.Step(); err == nil {
+		t.Fatal("second poll returned nil for a failed suspend")
+	}
+	expectState(t, h.d, supervisor.StateDraining)
+	assertCalls(t, w, "start", "drain", "suspend", "drain", "suspend")
+}
+
+func TestDrainSuspendRecoversAfterFailure(t *testing.T) {
+	w := &fakeWorker{drainExits: false, suspendErr: errors.New("EPERM")}
+	h := newHarness(t, awaySensors(), w)
+	step(t, h.d)
+	step(t, h.d)
+	h.sensors.idle = 5
+	_ = h.d.Step()
+	w.suspendErr = nil
+	step(t, h.d)
+	expectState(t, h.d, supervisor.StateSuspended)
+	assertCalls(t, w, "start", "drain", "suspend", "drain", "suspend")
+}
+
+func TestDrainStopsWorkerAfterRepeatedSuspendFailures(t *testing.T) {
+	w := &fakeWorker{drainExits: false, suspendErr: errors.New("EPERM")}
+	h := newHarness(t, awaySensors(), w)
+	step(t, h.d)
+	step(t, h.d)
+	h.sensors.idle = 5
+	for i := 0; i < maxSuspendFailures; i++ {
+		_ = h.d.Step()
+	}
+	expectState(t, h.d, supervisor.StateSleeping)
+	if w.running {
+		t.Fatal("worker still running after repeated suspend failures")
+	}
+	assertCalls(t, w, "start", "drain", "suspend", "drain", "suspend", "drain", "suspend", "stop")
+}
+
+func TestDrainStopFailureAfterSuspendLimitStaysDraining(t *testing.T) {
+	w := &fakeWorker{drainExits: false, suspendErr: errors.New("EPERM"), stopErr: errors.New("kill failed")}
+	h := newHarness(t, awaySensors(), w)
+	step(t, h.d)
+	step(t, h.d)
+	h.sensors.idle = 5
+	for i := 0; i < maxSuspendFailures; i++ {
+		_ = h.d.Step()
+	}
+	expectState(t, h.d, supervisor.StateDraining)
+}
+
 func TestRunningFailsClosedOnSensorError(t *testing.T) {
 	h := newHarness(t, awaySensors(), &fakeWorker{drainExits: true})
 	step(t, h.d)
@@ -281,13 +341,18 @@ func TestRunKeepsPollingAfterErrors(t *testing.T) {
 	h := newHarness(t, s, &fakeWorker{})
 	h.d.cfg.PollInterval = time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
+	defer cancel()
+	// Cancel from OnError once several failures have been seen, instead of sleeping for a fixed time.
+	const wantErrors = 3
+	h.d.cfg.OnError = func(err error) {
+		h.errs = append(h.errs, err)
+		if len(h.errs) >= wantErrors {
+			cancel()
+		}
+	}
 	must(t, h.d.Run(ctx))
-	if len(h.errs) == 0 {
-		t.Fatal("Run reported no step errors while sensors were failing")
+	if len(h.errs) < wantErrors {
+		t.Fatalf("Run reported %d step errors, want at least %d while sensors were failing", len(h.errs), wantErrors)
 	}
 	expectState(t, h.d, supervisor.StateSleeping)
 }
