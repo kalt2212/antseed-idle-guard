@@ -179,6 +179,31 @@ func TestDrainForcesKillOnTimeout(t *testing.T) {
 	}
 }
 
+func TestTryDrainGracefulReturnsTrue(t *testing.T) {
+	c := startHelper(t, "graceful")
+	exited, err := c.TryDrain(5 * time.Second)
+	must(t, err)
+	if !exited {
+		t.Fatal("TryDrain = false for a worker that handles SIGTERM")
+	}
+	if !c.Exited() {
+		t.Fatal("worker still running after TryDrain returned true")
+	}
+}
+
+func TestTryDrainTimeoutLeavesWorkerRunning(t *testing.T) {
+	c := startHelper(t, "stubborn")
+	exited, err := c.TryDrain(300 * time.Millisecond)
+	must(t, err)
+	if exited {
+		t.Fatal("TryDrain = true for a worker that ignores SIGTERM")
+	}
+	if c.Exited() {
+		t.Fatal("TryDrain killed the worker; it must leave it running so the caller can suspend it")
+	}
+	must(t, c.Drain(0))
+}
+
 func TestNewRejectsEmptyCommand(t *testing.T) {
 	for _, cmd := range []string{"", "   "} {
 		_, err := New(Config{Command: cmd})
@@ -197,6 +222,9 @@ func TestInvalidParamsReturnInvalidParams(t *testing.T) {
 	}
 	if err := c.Drain(-time.Second); !errors.Is(err, supervisor.ERR.InvalidParams) {
 		t.Fatalf("Drain(-1s) error = %v, want ERR.InvalidParams", err)
+	}
+	if _, err := c.TryDrain(-time.Second); !errors.Is(err, supervisor.ERR.InvalidParams) {
+		t.Fatalf("TryDrain(-1s) error = %v, want ERR.InvalidParams", err)
 	}
 	if err := c.Suspend(); !errors.Is(err, supervisor.ERR.InvalidParams) {
 		t.Fatalf("Suspend before Start error = %v, want ERR.InvalidParams", err)

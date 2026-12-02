@@ -132,6 +132,40 @@ func (c *Controller) Drain(timeout time.Duration) error {
 	return err
 }
 
+// TryDrain asks the worker to exit with SIGTERM and waits up to timeout. It returns true if the
+// worker exited in time. If it is still running, it returns false and leaves the process running,
+// so the caller can Suspend it instead of killing it. A negative timeout wraps
+// supervisor.ERR.InvalidParams. With no running worker it returns true.
+func (c *Controller) TryDrain(timeout time.Duration) (bool, error) {
+	if timeout < 0 {
+		return false, fmt.Errorf("%w: timeout must be >= 0, got %v", supervisor.ERR.InvalidParams, timeout)
+	}
+	c.mu.Lock()
+	if !c.alive() {
+		c.mu.Unlock()
+		return true, nil
+	}
+	done := c.done
+	if err := c.signalLocked(syscall.SIGCONT); err != nil {
+		c.mu.Unlock()
+		return false, err
+	}
+	if err := c.signalLocked(syscall.SIGTERM); err != nil {
+		c.mu.Unlock()
+		return false, err
+	}
+	c.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, nil
+	case <-timer.C:
+		return false, nil
+	}
+}
+
 // Stop terminates the worker cleanly, escalating to SIGKILL after a default grace period.
 func (c *Controller) Stop() error {
 	return c.Drain(defaultStopTimeout)

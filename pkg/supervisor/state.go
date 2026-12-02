@@ -10,6 +10,7 @@ import (
 // ERR.InvalidParams is the sentinel for validation and transition failures.
 var ERR = struct{ InvalidParams error }{InvalidParams: errors.New("ERR.InvalidParams")}
 
+// State is the idle guard state. Sleeping means the user is active and the worker is off or suspended.
 type State int
 
 const (
@@ -36,6 +37,7 @@ func (s State) String() string {
 	return fmt.Sprintf("State(%d)", int(s))
 }
 
+// Event is an input to the state machine.
 type Event int
 
 const (
@@ -73,19 +75,28 @@ type Transition struct {
 }
 
 type key struct {
-	from State
+	from  State
 	event Event
 }
 
+// transitions is the canonical diagram:
+//   Sleeping   --IdleDetected-->       Evaluating
+//   Evaluating --EvaluatePassed-->     Running   (policy OK: start worker)
+//   Evaluating --ActivityDetected-->   Sleeping  (user back or policy not met: rest)
+//   Running    --IdleDetected-->       Running   (still idle)
+//   Running    --ActivityDetected-->   Draining  (user active: drain worker)
+//   Draining   --DrainComplete-->      Sleeping  (finished in time)
+//   Draining   --DrainTimeout-->       Suspended (deadline passed: SIGSTOP)
+//   Suspended  --Resume-->             Sleeping  (clean restart)
 var transitions = map[key]State{
-	{StateSleeping, EventIdleDetected}:      StateEvaluating,
-	{StateEvaluating, EventEvaluatePassed}:  StateDraining,
-	{StateEvaluating, EventActivityDetected}: StateRunning,
-	{StateRunning, EventIdleDetected}:       StateEvaluating,
-	{StateDraining, EventActivityDetected}:  StateRunning,
-	{StateDraining, EventDrainTimeout}:      StateSuspended,
-	{StateDraining, EventDrainComplete}:     StateSuspended,
-	{StateSuspended, EventResume}:           StateSleeping,
+	{StateSleeping, EventIdleDetected}:     StateEvaluating,
+	{StateEvaluating, EventEvaluatePassed}: StateRunning,
+	{StateEvaluating, EventActivityDetected}: StateSleeping,
+	{StateRunning, EventIdleDetected}:      StateRunning,
+	{StateRunning, EventActivityDetected}:  StateDraining,
+	{StateDraining, EventDrainComplete}:    StateSleeping,
+	{StateDraining, EventDrainTimeout}:     StateSuspended,
+	{StateSuspended, EventResume}:          StateSleeping,
 }
 
 // StateMachine is safe for concurrent use.
@@ -96,10 +107,12 @@ type StateMachine struct {
 	nextID      int
 }
 
+// NewStateMachine returns a machine in StateSleeping.
 func NewStateMachine() *StateMachine {
 	return &StateMachine{state: StateSleeping, subscribers: map[int]chan Transition{}}
 }
 
+// State returns the current state.
 func (m *StateMachine) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()

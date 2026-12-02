@@ -6,6 +6,13 @@ import (
 	"testing"
 )
 
+func drive(t *testing.T, m *StateMachine, events ...Event) {
+	t.Helper()
+	for _, e := range events {
+		must(t, m.Apply(e))
+	}
+}
+
 func TestNewStartsSleeping(t *testing.T) {
 	m := NewStateMachine()
 	if got := m.State(); got != StateSleeping {
@@ -23,9 +30,9 @@ func TestValidTransitionsEmitEvents(t *testing.T) {
 		want  State
 	}{
 		{EventIdleDetected, StateEvaluating},
-		{EventEvaluatePassed, StateDraining},
-		{EventDrainComplete, StateSuspended},
-		{EventResume, StateSleeping},
+		{EventEvaluatePassed, StateRunning},
+		{EventActivityDetected, StateDraining},
+		{EventDrainComplete, StateSleeping},
 	}
 	for _, s := range steps {
 		if err := m.Apply(s.event); err != nil {
@@ -41,33 +48,56 @@ func TestValidTransitionsEmitEvents(t *testing.T) {
 	}
 }
 
-func TestActivityDuringEvaluationReturnsToRunning(t *testing.T) {
+func TestEvaluatingActivityReturnsToSleeping(t *testing.T) {
 	m := NewStateMachine()
-	must(t, m.Apply(EventIdleDetected))
-	must(t, m.Apply(EventActivityDetected))
+	drive(t, m, EventIdleDetected, EventActivityDetected)
+	if got := m.State(); got != StateSleeping {
+		t.Fatalf("state = %v, want %v", got, StateSleeping)
+	}
+}
+
+func TestRunningIdleStaysRunning(t *testing.T) {
+	m := NewStateMachine()
+	drive(t, m, EventIdleDetected, EventEvaluatePassed, EventIdleDetected)
 	if got := m.State(); got != StateRunning {
 		t.Fatalf("state = %v, want %v", got, StateRunning)
 	}
 }
 
+func TestRunningActivityStartsDrain(t *testing.T) {
+	m := NewStateMachine()
+	drive(t, m, EventIdleDetected, EventEvaluatePassed, EventActivityDetected)
+	if got := m.State(); got != StateDraining {
+		t.Fatalf("state = %v, want %v", got, StateDraining)
+	}
+}
+
 func TestDrainTimeoutSuspends(t *testing.T) {
 	m := NewStateMachine()
-	must(t, m.Apply(EventIdleDetected))
-	must(t, m.Apply(EventEvaluatePassed))
-	must(t, m.Apply(EventDrainTimeout))
+	drive(t, m, EventIdleDetected, EventEvaluatePassed, EventActivityDetected, EventDrainTimeout)
 	if got := m.State(); got != StateSuspended {
 		t.Fatalf("state = %v, want %v", got, StateSuspended)
 	}
 }
 
-func TestInvalidTransitionReturnsInvalidParams(t *testing.T) {
+func TestResumeReturnsToSleeping(t *testing.T) {
 	m := NewStateMachine()
-	err := m.Apply(EventResume)
-	if !errors.Is(err, ERR.InvalidParams) {
-		t.Fatalf("error = %v, want ERR.InvalidParams", err)
-	}
+	drive(t, m, EventIdleDetected, EventEvaluatePassed, EventActivityDetected, EventDrainTimeout, EventResume)
 	if got := m.State(); got != StateSleeping {
-		t.Fatalf("state changed on invalid transition: %v", got)
+		t.Fatalf("state = %v, want %v", got, StateSleeping)
+	}
+}
+
+func TestInvalidTransitionsReturnInvalidParams(t *testing.T) {
+	for _, e := range []Event{EventActivityDetected, EventEvaluatePassed, EventDrainComplete, EventDrainTimeout, EventResume} {
+		m := NewStateMachine()
+		err := m.Apply(e)
+		if !errors.Is(err, ERR.InvalidParams) {
+			t.Fatalf("Apply(%v) from Sleeping error = %v, want ERR.InvalidParams", e, err)
+		}
+		if got := m.State(); got != StateSleeping {
+			t.Fatalf("state changed on invalid transition: %v", got)
+		}
 	}
 }
 
@@ -85,7 +115,7 @@ func TestConcurrentApplyKeepsStateConsistent(t *testing.T) {
 	}
 	wg.Wait()
 	switch m.State() {
-	case StateSleeping, StateEvaluating, StateRunning:
+	case StateSleeping, StateEvaluating:
 	default:
 		t.Fatalf("unexpected state after concurrent use: %v", m.State())
 	}
